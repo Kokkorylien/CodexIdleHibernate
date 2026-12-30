@@ -84,7 +84,8 @@ namespace CodexIdleHibernate
     public sealed class ChatState
     {
         public string Id, Title, Host, Status;
-        public bool IsIdle { get { return Status == "idle" || Status == "notLoaded"; } }
+        public string Client = "Codex";
+        public bool IsIdle { get { return Status == "idle" || Status == "notLoaded" || Status == "awaitingInput"; } }
         public bool IsActive { get { return Status == "active"; } }
     }
 
@@ -98,15 +99,16 @@ namespace CodexIdleHibernate
         {
             get
             {
-                if (Chats.Count == 0) return "未取得本机 Codex 会话，继续等待。";
+                if (Chats.Count == 0) return "未取得本机客户端会话，继续等待。";
                 if (Chats.Any(x => !x.IsIdle && !x.IsActive)) return "存在无法识别的会话状态，继续等待。";
-                return ActiveCount > 0 ? "仍有 " + ActiveCount + " 个会话正在运行。" : "本机 Codex 会话全部空闲。";
+                if (ActiveCount > 0) return "仍有 " + ActiveCount + " 个会话或后台命令正在运行。";
+                return Chats.Any(x => x.Status == "awaitingInput") ? "没有会话正在执行；部分会话在等待回复。" : "本机客户端会话全部空闲。";
             }
         }
         public object Record()
         {
             return new { checkedUtc = CheckedUtc.ToString("o"), allIdle = AllIdle, active = ActiveCount,
-                chats = Chats.Select(x => new { id = x.Id, title = x.Title, host = x.Host, status = x.Status }).ToArray() };
+                chats = Chats.Select(x => new { id = x.Id, title = x.Title, host = x.Host, status = x.Status, client = x.Client }).ToArray() };
         }
     }
 
@@ -147,7 +149,7 @@ namespace CodexIdleHibernate
             return Json.Map(Json.Decode(Json.Text(item, "text")));
         }
         public static async Task<IDictionary<string, object>> CallAsync(string pipePath, string callerId,
-            IDictionary<string, object> arguments, CancellationToken token)
+            IDictionary<string, object> arguments, CancellationToken token, string tool = "list_threads")
         {
             const string prefix = @"\\.\pipe\";
             if (!pipePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("本地管道路径无效。");
@@ -163,7 +165,7 @@ namespace CodexIdleHibernate
                         string id = Guid.NewGuid().ToString();
                         var request = new { jsonrpc = "2.0", id = id, method = "tools/call", @params = new {
                             callerSource = "codex", hostId = "local", @namespace = "codex_app", threadId = callerId,
-                            turnId = "idle-monitor-read-only", callId = Guid.NewGuid().ToString(), tool = "list_threads", arguments = arguments } };
+                            turnId = "idle-monitor-read-only", callId = Guid.NewGuid().ToString(), tool = tool, arguments = arguments } };
                         byte[] body = Encoding.UTF8.GetBytes(Json.Encode(request));
                         byte[] header = BitConverter.GetBytes(body.Length);
                         await stream.WriteAsync(header, 0, header.Length, timeout.Token).ConfigureAwait(false);
@@ -214,7 +216,8 @@ namespace CodexIdleHibernate
                     {
                         Func<IDictionary<string, object>, CancellationToken, Task<IDictionary<string, object>>> call =
                             (args, ct) => PipeRpc.CallAsync(pipe, CallerId, args, ct);
-                        snapshot.Chats.AddRange((await QueryPipeAsync(call, timeout.Token).ConfigureAwait(false)).Chats);
+                        snapshot.Chats.AddRange((await QueryPipeAsync(call, timeout.Token,
+                            (args, ct) => PipeRpc.CallAsync(pipe, CallerId, args, ct, "read_thread")).ConfigureAwait(false)).Chats);
                     }
                     snapshot.CheckedUtc = DateTime.UtcNow;
                     return snapshot;
@@ -239,7 +242,8 @@ namespace CodexIdleHibernate
                 Title = row.TryGetValue("title", out title) && title is string ? (string)title : id };
         }
         public static async Task<Snapshot> QueryPipeAsync(
-            Func<IDictionary<string, object>, CancellationToken, Task<IDictionary<string, object>>> call, CancellationToken token)
+            Func<IDictionary<string, object>, CancellationToken, Task<IDictionary<string, object>>> call, CancellationToken token,
+            Func<IDictionary<string, object>, CancellationToken, Task<IDictionary<string, object>>> read = null)
         {
             var recent = await call(new Dictionary<string, object> { { "limit", 50 } }, token).ConfigureAwait(false);
             if (Convert.ToInt32(Json.Get(recent, "schemaVersion")) != 4) throw new InvalidDataException("Codex 状态接口版本已变化。");
@@ -273,9 +277,65 @@ namespace CodexIdleHibernate
                     throw new InvalidDataException("Codex 分页游标无效或重复。");
             } while (cursor != null);
             if (historyCount == 0) throw new InvalidDataException("未能核实本机完整会话列表。");
+            if (read != null)
+            foreach (var chat in chats.Values.Where(x => x.IsActive))
+            {
+                try { if (await IsAwaitingInputAsync(chat.Id, read, token).ConfigureAwait(false)) chat.Status = "awaitingInput"; }
+                catch (OperationCanceledException) { token.ThrowIfCancellationRequested(); }
+                catch (Exception) { /* Unverified detail keeps the chat active. */ }
+                token.ThrowIfCancellationRequested();
+            }
             var snapshot = new Snapshot();
             snapshot.Chats.AddRange(chats.Values.OrderBy(x => x.IsIdle).ThenBy(x => x.Title));
             return snapshot;
+        }
+        public static async Task<bool> IsAwaitingInputAsync(string threadId,
+            Func<IDictionary<string, object>, CancellationToken, Task<IDictionary<string, object>>> read, CancellationToken token)
+        {
+            var args = new Dictionary<string, object> { { "threadId", threadId }, { "hostId", "local" },
+                { "turnLimit", 1 }, { "itemLimit", 1 }, { "maxOutputCharsPerItem", 0 }, { "includeOutputs", false } };
+            var detail = await read(args, token).ConfigureAwait(false);
+            if (Convert.ToInt32(Json.Get(detail, "schemaVersion")) != 1) return false;
+            var thread = Json.Map(Json.Get(detail, "thread"));
+            if (Json.Text(thread, "id") != threadId || Json.Text(thread, "hostId") != "local" || Json.Text(thread, "kind") != "codex") return false;
+            var status = Json.Map(Json.Get(thread, "status"));
+            if (Json.Text(status, "type") != "active") return false;
+            var flags = Json.List(status, "activeFlags");
+            if (flags.Count != 1 || !Object.Equals(flags[0], "waitingOnUserInput")) return false;
+            var turns = Json.List(detail, "turns");
+            if (turns.Count != 1) return false;
+            var page = Json.Map(turns[0]);
+            if (Json.Text(page, "status") != "inProgress") return false;
+            string turnId = Json.Text(page, "id");
+            var cursors = new HashSet<string>();
+            while (true)
+            {
+                if (Json.List(page, "items").Cast<object>().Any(ItemMayBeRunning)) return false;
+                object next;
+                if (!page.TryGetValue("nextItemCursor", out next) || next == null) return true;
+                string cursor = next as string;
+                if (String.IsNullOrWhiteSpace(cursor) || cursors.Count == 12 || !cursors.Add(cursor)) return false;
+                page = await read(new Dictionary<string, object> { { "threadId", threadId }, { "hostId", "local" },
+                    { "itemCursor", cursor }, { "itemLimit", 100 }, { "maxOutputCharsPerItem", 0 }, { "includeOutputs", false } }, token).ConfigureAwait(false);
+                if (Json.Text(page, "threadId") != threadId || Json.Text(page, "turnId") != turnId) return false;
+            }
+        }
+        static bool ItemMayBeRunning(object value)
+        {
+            var item = Json.Map(value);
+            string type = Json.Text(item, "type");
+            object state;
+            if (type == "collabAgentToolCall")
+            {
+                if (!item.TryGetValue("agentsStates", out state) || state == null) return true;
+                if (Json.Map(state).Values.Any(agent =>
+                    !new[] { "completed", "errored", "shutdown", "notFound" }.Contains(Json.Text(Json.Map(agent), "status")))) return true;
+            }
+            if (item.TryGetValue("status", out state))
+                return !new[] { "completed", "failed", "declined", "interrupted", "cancelled" }.Contains(state as string);
+            // Text/reasoning items in this view have no status. Unknown item types must not prove idleness.
+            return !new[] { "userMessage", "agentMessage", "reasoning", "plan", "contextCompaction", "webSearch",
+                "enteredReviewMode", "exitedReviewMode" }.Contains(type);
         }
         static void Merge(IDictionary<string, ChatState> chats, ChatState row)
         {
@@ -292,20 +352,27 @@ namespace CodexIdleHibernate
         public DateTime? DeadlineUtc;
     }
 
+    public enum MonitorOutcome { Committed, InputLimitReached }
+
     public sealed class MonitorLoop
     {
+        enum Attempt { Committed, InputSkipped, NotIdle }
+        public const int InputSkipLimit = 3;
+        public const string InputLimitMessage = "会话已空闲，连续三轮有键鼠操作，监测已停止。";
         readonly Func<CancellationToken, Task<Snapshot>> query;
         readonly Func<int, CancellationToken, Task> delay;
-        readonly Func<CancellationToken, Task> action;
+        readonly Func<CancellationToken, Task<bool>> action;
         readonly Action<MonitorEvent> report;
         readonly int intervalMs, countdownMs;
-        public MonitorLoop(Func<CancellationToken, Task<Snapshot>> query, Func<CancellationToken, Task> action,
+        readonly Func<bool> userActive;
+        public MonitorLoop(Func<CancellationToken, Task<Snapshot>> query, Func<CancellationToken, Task<bool>> action,
             Action<MonitorEvent> report, int intervalMs = 60000, int countdownMs = 30000,
-            Func<int, CancellationToken, Task> delay = null)
+            Func<int, CancellationToken, Task> delay = null, Func<bool> userActive = null)
         {
             this.query = query; this.action = action; this.report = report;
             this.intervalMs = intervalMs; this.countdownMs = countdownMs;
             this.delay = delay ?? ((ms, ct) => Task.Delay(ms, ct));
+            this.userActive = userActive ?? (() => false);
         }
         async Task<Snapshot> ReadAsync(CancellationToken token)
         {
@@ -324,25 +391,41 @@ namespace CodexIdleHibernate
                 return null;
             }
         }
-        public async Task RunAsync(CancellationToken token)
+        async Task<Attempt> TryHibernateAsync(CancellationToken token)
         {
+            if (userActive()) return Attempt.InputSkipped;
+            report(new MonitorEvent { Stage = "countdown", Message = "会话全部空闲且过去 60 秒无键鼠操作，倒计时后复查并休眠。",
+                DeadlineUtc = DateTime.UtcNow.AddMilliseconds(countdownMs) });
+            await delay(countdownMs, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (userActive()) return Attempt.InputSkipped;
+            var final = await ReadAsync(token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (final == null || !final.AllIdle) return Attempt.NotIdle;
+            if (userActive()) return Attempt.InputSkipped;
+            bool committed = await action(token).ConfigureAwait(false);
+            return committed ? Attempt.Committed : Attempt.InputSkipped;
+        }
+        public async Task<MonitorOutcome> RunAsync(CancellationToken token)
+        {
+            int consecutiveSkips = 0;
             while (true)
             {
                 token.ThrowIfCancellationRequested();
                 var current = await ReadAsync(token).ConfigureAwait(false);
-                if (current != null && current.AllIdle)
+                token.ThrowIfCancellationRequested();
+                var attempt = current != null && current.AllIdle
+                    ? await TryHibernateAsync(token).ConfigureAwait(false) : Attempt.NotIdle;
+                token.ThrowIfCancellationRequested();
+                if (attempt == Attempt.Committed) return MonitorOutcome.Committed;
+                if (attempt == Attempt.InputSkipped)
                 {
-                    report(new MonitorEvent { Stage = "countdown", Message = "全部空闲，倒计时后复查并休眠。",
-                        DeadlineUtc = DateTime.UtcNow.AddMilliseconds(countdownMs) });
-                    await delay(countdownMs, token).ConfigureAwait(false);
-                    var final = await ReadAsync(token).ConfigureAwait(false);
-                    if (final != null && final.AllIdle)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        await action(token).ConfigureAwait(false);
-                        return; // One successful or failed power attempt per arming; never retry it automatically.
-                    }
+                    consecutiveSkips++;
+                    report(new MonitorEvent { Stage = "input_skipped", Message = "本轮检测到键鼠操作，跳过休眠（" +
+                        consecutiveSkips + "/" + InputSkipLimit + "）。" });
+                    if (consecutiveSkips == InputSkipLimit) return MonitorOutcome.InputLimitReached;
                 }
+                else consecutiveSkips = 0;
                 report(new MonitorEvent { Stage = "waiting", Message = "继续等待下一轮检查。",
                     DeadlineUtc = DateTime.UtcNow.AddMilliseconds(intervalMs) });
                 await delay(intervalMs, token).ConfigureAwait(false);

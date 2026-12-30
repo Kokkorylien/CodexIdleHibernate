@@ -37,7 +37,7 @@ namespace CodexIdleHibernate
                 }
                 if (args.Contains("--check"))
                 {
-                    var result = new DesktopBridge(CallerId()).QueryAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    var result = new ClientBridge(CallerId).QueryAsync(CancellationToken.None).GetAwaiter().GetResult();
                     File.WriteAllText(Path.Combine(Root, "last-check.json"), Json.Encode(result.Record()), new System.Text.UTF8Encoding(false));
                     return 0;
                 }
@@ -69,12 +69,15 @@ namespace CodexIdleHibernate
 
     sealed class MainWindow : Form
     {
+        const int WmPowerBroadcast = 0x0218, PbtApmSuspend = 0x0004,
+            PbtApmResumeSuspend = 0x0007, PbtApmResumeAutomatic = 0x0012;
         readonly Label status = new Label(), timing = new Label();
         readonly Button start = new Button(), stop = new Button();
         readonly CheckBox dryRun = new CheckBox();
         readonly DataGridView chats = new DataGridView();
         readonly System.Windows.Forms.Timer clock = new System.Windows.Forms.Timer { Interval = 250 };
-        readonly DesktopBridge bridge;
+        readonly Func<CancellationToken, Task<Snapshot>> querySessions;
+        readonly Func<bool> userActive;
         readonly object logLock = new object();
         readonly EventWaitHandle stopSignal;
         readonly RegisteredWaitHandle stopRegistration;
@@ -86,12 +89,14 @@ namespace CodexIdleHibernate
         CancellationTokenSource session;
         DateTime? deadline;
         string phase = "stopped";
+        string cancellationReason;
         bool closing;
         bool exitRequested;
-        public MainWindow(bool arm, bool simulate)
+        public MainWindow(bool arm, bool simulate, Func<CancellationToken, Task<Snapshot>> query = null, Func<bool> userActive = null)
         {
-            bridge = new DesktopBridge(Program.CallerId());
-            Text = "Codex 空闲后休眠";
+            querySessions = query ?? new ClientBridge(Program.CallerId).QueryAsync;
+            this.userActive = userActive ?? SystemInput.HasRecentInput;
+            Text = "Codex / T3 Code 空闲后休眠";
             ShowInTaskbar = true;
             ShowIcon = true;
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -109,22 +114,22 @@ namespace CodexIdleHibernate
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
-            var title = new Label { Text = "等待 Codex 完成，再休眠电脑", Font = new Font(Font.FontFamily, 15F, FontStyle.Bold), Dock = DockStyle.Fill };
-            var hint = new Label { Text = "每 60 秒检查本机全部 Codex 会话（含当前会话）。\n空闲 30 秒后复查并休眠；点 X 后仍在托盘运行。", Dock = DockStyle.Fill };
+            var title = new Label { Text = "等待 Codex / T3 Code 完成，再休眠电脑", Font = new Font(Font.FontFamily, 15F, FontStyle.Bold), Dock = DockStyle.Fill };
+            var hint = new Label { Text = "每 60 秒检查会话、后台命令及键鼠操作。确认空闲后倒计时 30 秒。\n连续三轮因操作跳过，或 Windows 睡眠、休眠后恢复，均停止监测。", Dock = DockStyle.Fill };
             status.Text = "尚未开始监测。"; status.Dock = DockStyle.Fill; status.ForeColor = Color.FromArgb(35, 83, 160);
             chats.Dock = DockStyle.Fill; chats.ReadOnly = true; chats.AllowUserToAddRows = false;
             chats.AllowUserToDeleteRows = false; chats.AllowUserToResizeRows = false; chats.RowHeadersVisible = false;
             chats.BackgroundColor = Color.White; chats.BorderStyle = BorderStyle.FixedSingle;
             chats.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill; chats.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             chats.MultiSelect = false; chats.ColumnHeadersHeight = 30;
-            chats.Columns.Add("status", "状态"); chats.Columns.Add("title", "会话");
-            chats.Columns[0].FillWeight = 20; chats.Columns[1].FillWeight = 80;
+            chats.Columns.Add("status", "状态"); chats.Columns.Add("title", "会话 / 后台命令"); chats.Columns.Add("client", "客户端");
+            chats.Columns[0].FillWeight = 16; chats.Columns[1].FillWeight = 64; chats.Columns[2].FillWeight = 20;
             timing.Dock = DockStyle.Fill; timing.TextAlign = ContentAlignment.MiddleLeft;
             var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
-            start.Text = "开始监测"; start.Size = new Size(115, 34);
+            start.Text = "开始监测"; start.Size = new Size(150, 34);
             stop.Text = "取消监测"; stop.Size = new Size(115, 34); stop.Enabled = false;
             dryRun.Text = "仅测试（不休眠）"; dryRun.AutoSize = true; dryRun.Checked = simulate; dryRun.Margin = new Padding(16, 8, 0, 0);
-            var logs = new Button { Text = "查看日志", Size = new Size(100, 34), Margin = new Padding(16, 3, 0, 0) };
+            var logs = new Button { Text = "查看日志", Size = new Size(90, 34), Margin = new Padding(10, 3, 0, 0) };
             logs.Click += (s, e) => { string dir = Path.Combine(Program.Root, "logs"); Directory.CreateDirectory(dir); Process.Start("explorer.exe", "\"" + dir + "\""); };
             actions.Controls.AddRange(new Control[] { start, stop, dryRun, logs });
             layout.Controls.Add(title); layout.Controls.Add(hint); layout.Controls.Add(status); layout.Controls.Add(chats); layout.Controls.Add(timing); layout.Controls.Add(actions);
@@ -184,7 +189,7 @@ namespace CodexIdleHibernate
         void UpdateTray(string message)
         {
             bool running = session != null && !session.IsCancellationRequested;
-            trayStart.Enabled = !running;
+            trayStart.Enabled = session == null;
             trayStop.Enabled = running && phase != "committed";
             string text = Text + " · " + message;
             tray.Text = text.Length > 63 ? text.Substring(0, 63) : text;
@@ -202,33 +207,61 @@ namespace CodexIdleHibernate
         }
         void Cancel()
         {
-            if (session == null) return;
+            StopMonitoring("user_cancelled", "已取消监测。");
+        }
+        void StopMonitoring(string reason, string message)
+        {
+            if (session == null || session.IsCancellationRequested) return;
+            cancellationReason = reason;
             session.Cancel(); deadline = null; phase = "stopped";
-            status.Text = "已取消监测。"; timing.Text = "本次不会休眠，可随时重新开始。";
+            status.Text = message; timing.Text = "如需再次监测，请点击「开始监测」。";
             stop.Enabled = false;
-            UpdateTray("已取消监测");
+            UpdateTray(message);
+        }
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == WmPowerBroadcast)
+            {
+                int powerEvent = message.WParam.ToInt32();
+                // Cancel on suspend as well, so an expired timer cannot win a race on wake.
+                if (powerEvent == PbtApmSuspend)
+                    StopMonitoring("system_suspended", "Windows 进入睡眠或休眠，监测已停止。");
+                else if (powerEvent == PbtApmResumeAutomatic || powerEvent == PbtApmResumeSuspend)
+                    StopMonitoring("system_resumed", "Windows 已恢复，监测已停止。");
+            }
+            base.WndProc(ref message);
         }
         async Task ArmAsync()
         {
             if (session != null) return;
             var run = new CancellationTokenSource(); session = run;
+            cancellationReason = null;
             bool simulate = dryRun.Checked;
             start.Enabled = false; dryRun.Enabled = false; stop.Enabled = true;
             UpdateTray("正在监测");
             try
             {
-                Log("armed", new { intervalSeconds = 60, countdownSeconds = 30, dryRun = simulate });
-                var loop = new MonitorLoop(bridge.QueryAsync, ct => CommitAsync(run, simulate, ct), item => {
+                Log("armed", new { intervalSeconds = 60, countdownSeconds = 30, inputSkipLimit = MonitorLoop.InputSkipLimit, dryRun = simulate });
+                var loop = new MonitorLoop(querySessions, ct => CommitAsync(run, simulate, ct), item => {
                     Log(item.Stage, new { message = item.Message, snapshot = item.Snapshot == null ? null : item.Snapshot.Record() });
                     if (!closing && !run.IsCancellationRequested && IsHandleCreated)
                         BeginInvoke((Action)(() => { if (!closing && session == run && !run.IsCancellationRequested) ShowEvent(item); }));
-                });
-                await loop.RunAsync(run.Token);
-                status.Text = simulate ? "测试完成：已走完休眠流程，未执行休眠。" : "已执行一次休眠，监测已停止。";
+                }, userActive: userActive);
+                var outcome = await loop.RunAsync(run.Token);
+                run.Token.ThrowIfCancellationRequested();
                 phase = "stopped"; deadline = null; timing.Text = "如需再次监测，请点击「开始监测」。";
-                Log("completed", new { dryRun = simulate });
+                if (outcome == MonitorOutcome.InputLimitReached)
+                {
+                    status.Text = MonitorLoop.InputLimitMessage;
+                    Log("stopped_on_input_limit", new { limit = MonitorLoop.InputSkipLimit, dryRun = simulate });
+                }
+                else
+                {
+                    status.Text = simulate ? "测试完成：已走完休眠流程，未执行休眠。" : "已执行一次休眠，监测已停止。";
+                    Log("completed", new { dryRun = simulate });
+                }
             }
-            catch (OperationCanceledException) { Log("cancelled", new { reason = closing ? "window_closed" : "user_cancelled" }); }
+            catch (OperationCanceledException) { Log("cancelled", new { reason = cancellationReason ?? (closing ? "window_closed" : "cancelled") }); }
             catch (Exception error)
             {
                 status.Text = "监测已停止：" + error.Message; deadline = null; phase = "stopped";
@@ -241,7 +274,7 @@ namespace CodexIdleHibernate
                 if (!closing) { start.Enabled = true; dryRun.Enabled = true; stop.Enabled = false; UpdateTray(status.Text); }
             }
         }
-        Task CommitAsync(CancellationTokenSource run, bool simulate, CancellationToken token)
+        Task<bool> CommitAsync(CancellationTokenSource run, bool simulate, CancellationToken token)
         {
             var done = new TaskCompletionSource<bool>();
             if (closing || token.IsCancellationRequested) { done.SetCanceled(); return done.Task; }
@@ -250,6 +283,7 @@ namespace CodexIdleHibernate
                 if (closing || session != run || token.IsCancellationRequested) { done.TrySetCanceled(); return; }
                 try
                 {
+                    if (userActive()) { done.TrySetResult(false); return; }
                     deadline = null; phase = "committed"; stop.Enabled = false;
                     UpdateTray(simulate ? "正在完成演练" : "正在休眠");
                     Log(simulate ? "dry_run_would_hibernate" : "hibernate_requested", new { command = "shutdown.exe /h" });
@@ -279,16 +313,25 @@ namespace CodexIdleHibernate
             {
                 phase = "waiting"; deadline = item.DeadlineUtc; UpdateClock(); return;
             }
-            status.Text = item.Message;
-            UpdateTray(item.Message);
+            string message = item.Message;
+            if (item.Stage == "error")
+            {
+                // The previous snapshot is not evidence of work in a failed round.
+                chats.Rows.Clear();
+                message += " 本轮状态未确认，不会休眠。";
+            }
+            status.Text = message;
+            UpdateTray(message);
             phase = item.Stage; deadline = item.DeadlineUtc;
+            if (!deadline.HasValue) timing.Text = "";
             if (item.Snapshot != null)
             {
                 chats.Rows.Clear();
                 foreach (var chat in item.Snapshot.Chats)
                 {
-                    string text = chat.IsActive ? "运行中" : chat.Status == "notLoaded" ? "未加载" : chat.Status == "idle" ? "空闲" : chat.Status;
-                    int i = chats.Rows.Add(text, chat.Title);
+                    string text = chat.IsActive ? "运行中" : chat.Status == "awaitingInput" ? "等待回复" :
+                        chat.Status == "notLoaded" ? "未加载" : chat.Status == "idle" ? "空闲" : chat.Status;
+                    int i = chats.Rows.Add(text, chat.Title, chat.Client);
                     chats.Rows[i].DefaultCellStyle.ForeColor = chat.IsActive ? Color.FromArgb(175, 83, 12) : Color.FromArgb(70, 75, 82);
                     chats.Rows[i].Cells[1].ToolTipText = chat.Id;
                 }
