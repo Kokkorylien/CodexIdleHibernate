@@ -46,13 +46,26 @@ namespace CodexIdleHibernate
             bool inputActive = true;
             string runtimeState = "idle";
             bool queryFails = false;
+            int recoveryReads = 0;
+            TaskCompletionSource<bool> retry = null;
             Application.EnableVisualStyles();
             var window = new MainWindow(false, true, ct => {
                 if (queryFails) throw new TimeoutException("读取 Codex 会话状态超时。");
                 var snapshot = new Snapshot();
-                snapshot.Chats.Add(new ChatState { Id = "ui-fixture", Title = "测试会话", Client = "T3 Code", Status = runtimeState });
+                if (retry != null && Interlocked.Increment(ref recoveryReads) == 1)
+                    snapshot.UnavailableSources.Add("Codex", "Codex list_threads（等待响应）超时。");
+                snapshot.Chats.Add(new ChatState { Id = "ui-fixture", Title = "测试会话", Client = "T3 Code",
+                    Status = snapshot.UnavailableSources.Count == 0 ? runtimeState : "idle" });
                 return Task.FromResult(snapshot);
-            }, () => inputActive);
+            }, () => inputActive, async (ms, ct) => {
+                var gate = retry;
+                if (gate != null && recoveryReads == 1)
+                {
+                    await Task.WhenAny(gate.Task, Task.Delay(Timeout.Infinite, ct));
+                    ct.ThrowIfCancellationRequested();
+                }
+                else await Task.Delay(ms, ct);
+            });
             window.Shown += async (s, e) => {
                 try
                 {
@@ -126,6 +139,29 @@ namespace CodexIdleHibernate
                     var message = Field<Label>(window, "status").Text;
                     Check(rows.Count == 0 && message.Contains("超时") && message.Contains("不会休眠") && !run.IsCancellationRequested,
                         "timed-out scan clears the previous active row and keeps waiting without sleeping");
+                    Invoke(window, "Cancel");
+                    await Until(() => Field<CancellationTokenSource>(window, "session") == null);
+                    retry = new TaskCompletionSource<bool>(); queryFails = false;
+                    Field<ToolStripMenuItem>(window, "trayStart").PerformClick();
+                    await Until(() => Field<string>(window, "phase") == "waiting");
+                    run = Field<CancellationTokenSource>(window, "session");
+                    Check(rows.Count == 2 && (string)rows[0].Cells[2].Value == "T3 Code" && (string)rows[0].Cells[0].Value == "空闲" &&
+                        (string)rows[1].Cells[0].Value == "未确认" && (string)rows[1].Cells[2].Value == "Codex",
+                        "a partial timeout keeps fresh T3 results and displays which source was not verified");
+                    window.Close();
+                    retry.SetResult(true);
+                    await Until(() => rows.Count == 1 && (string)rows[0].Cells[0].Value == "运行中");
+                    Check(!window.Visible && Field<CancellationTokenSource>(window, "session") == run && recoveryReads == 2,
+                        "the next round recovers while the window stays hidden without user action");
+                    Invoke(window, "Cancel");
+                    await Until(() => Field<CancellationTokenSource>(window, "session") == null);
+                    ((ToolStripMenuItem)tray.ContextMenuStrip.Items[0]).PerformClick();
+                    Check(window.Visible && Field<CancellationTokenSource>(window, "session") == null && recoveryReads == 2,
+                        "restoring the window does not query or rearm a stopped monitor");
+                    retry = null;
+                    Field<ToolStripMenuItem>(window, "trayStart").PerformClick();
+                    await Until(() => Field<string>(window, "phase") == "waiting");
+                    run = Field<CancellationTokenSource>(window, "session");
                     ((ToolStripMenuItem)tray.ContextMenuStrip.Items[tray.ContextMenuStrip.Items.Count - 1]).PerformClick();
                     Check(window.IsDisposed && !tray.Visible && run.IsCancellationRequested, "tray Exit cancels monitoring and removes the icon");
                     results.AppendLine("No power commands executed; dry-run was forced. Core checks separately cover automatic continuation and countdown/final-query input.");

@@ -93,12 +93,15 @@ namespace CodexIdleHibernate
     {
         public DateTime CheckedUtc = DateTime.UtcNow;
         public readonly List<ChatState> Chats = new List<ChatState>();
+        public readonly Dictionary<string, string> UnavailableSources = new Dictionary<string, string>();
         public int ActiveCount { get { return Chats.Count(x => x.IsActive); } }
-        public bool AllIdle { get { return Chats.Count > 0 && Chats.All(x => x.IsIdle); } }
+        public bool AllIdle { get { return UnavailableSources.Count == 0 && Chats.Count > 0 && Chats.All(x => x.IsIdle); } }
         public string Description
         {
             get
             {
+                if (UnavailableSources.Count != 0)
+                    return "未能确认 " + String.Join("、", UnavailableSources.Keys) + " 的状态，本轮不会休眠。";
                 if (Chats.Count == 0) return "未取得本机客户端会话，继续等待。";
                 if (Chats.Any(x => !x.IsIdle && !x.IsActive)) return "存在无法识别的会话状态，继续等待。";
                 if (ActiveCount > 0) return "仍有 " + ActiveCount + " 个会话或后台命令正在运行。";
@@ -108,6 +111,7 @@ namespace CodexIdleHibernate
         public object Record()
         {
             return new { checkedUtc = CheckedUtc.ToString("o"), allIdle = AllIdle, active = ActiveCount,
+                unavailableSources = UnavailableSources,
                 chats = Chats.Select(x => new { id = x.Id, title = x.Title, host = x.Host, status = x.Status, client = x.Client }).ToArray() };
         }
     }
@@ -139,7 +143,7 @@ namespace CodexIdleHibernate
         {
             if (Json.Text(response, "jsonrpc") != "2.0" || Json.Text(response, "id") != id)
                 throw new InvalidDataException("Codex 响应标识不匹配。");
-            if (response.ContainsKey("error")) throw new InvalidDataException("Codex 拒绝查询：" + Json.Encode(response["error"]));
+            if (response.ContainsKey("error")) throw new InvalidDataException("Codex 拒绝查询。");
             var result = Json.Map(Json.Get(response, "result"));
             if (!Object.Equals(Json.Get(result, "success"), true)) throw new InvalidDataException("Codex 会话查询失败。");
             var items = Json.List(result, "contentItems");
@@ -159,9 +163,11 @@ namespace CodexIdleHibernate
                 timeout.CancelAfter(12000);
                 using (timeout.Token.Register(() => stream.Dispose()))
                 {
+                    string phase = "连接";
                     try
                     {
                         await stream.ConnectAsync(12000, timeout.Token).ConfigureAwait(false);
+                        phase = "发送";
                         string id = Guid.NewGuid().ToString();
                         var request = new { jsonrpc = "2.0", id = id, method = "tools/call", @params = new {
                             callerSource = "codex", hostId = "local", @namespace = "codex_app", threadId = callerId,
@@ -170,6 +176,7 @@ namespace CodexIdleHibernate
                         byte[] header = BitConverter.GetBytes(body.Length);
                         await stream.WriteAsync(header, 0, header.Length, timeout.Token).ConfigureAwait(false);
                         await stream.WriteAsync(body, 0, body.Length, timeout.Token).ConfigureAwait(false);
+                        phase = "等待响应";
                         while (true)
                         {
                             var response = await ReadFrameAsync(stream, timeout.Token).ConfigureAwait(false);
@@ -178,10 +185,14 @@ namespace CodexIdleHibernate
                                 return ToolPayload(response, id);
                         }
                     }
-                    catch (Exception)
+                    catch (Exception error)
                     {
                         token.ThrowIfCancellationRequested();
-                        if (timeout.IsCancellationRequested) throw new TimeoutException("读取 Codex 会话状态超时。");
+                        string operation = "Codex " + tool + "（" + phase + "）";
+                        if (timeout.IsCancellationRequested || error is TimeoutException)
+                            throw new TimeoutException(operation + "超时。", error);
+                        if (error is IOException || error is ArgumentException || error is InvalidOperationException)
+                            throw new IOException(operation + "失败：" + error.GetType().Name + "。", error);
                         throw;
                     }
                 }
@@ -202,22 +213,19 @@ namespace CodexIdleHibernate
             return Directory.GetFiles(@"\\.\pipe\").Where(x => Regex.IsMatch(Path.GetFileName(x),
                 @"^codex-app-tools-[0-9a-fA-F-]{36}$")).OrderBy(x => x).ToArray();
         }
-        public async Task<Snapshot> QueryAsync(CancellationToken token)
+        public async Task<Snapshot> QueryAsync(string[] pipes, CancellationToken token)
         {
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 timeout.CancelAfter(30000);
                 try
                 {
-                    var pipes = DiscoverPipes();
                     if (pipes.Length == 0) throw new IOException("未连接到 Codex 桌面，请保持 Codex 打开。");
                     var snapshot = new Snapshot();
                     foreach (string pipe in pipes)
                     {
-                        Func<IDictionary<string, object>, CancellationToken, Task<IDictionary<string, object>>> call =
-                            (args, ct) => PipeRpc.CallAsync(pipe, CallerId, args, ct);
-                        snapshot.Chats.AddRange((await QueryPipeAsync(call, timeout.Token,
-                            (args, ct) => PipeRpc.CallAsync(pipe, CallerId, args, ct, "read_thread")).ConfigureAwait(false)).Chats);
+                        snapshot.Chats.AddRange((await QueryPipeAsync(
+                            (tool, args, ct) => PipeRpc.CallAsync(pipe, CallerId, args, ct, tool), timeout.Token).ConfigureAwait(false)).Chats);
                     }
                     snapshot.CheckedUtc = DateTime.UtcNow;
                     return snapshot;
@@ -241,25 +249,22 @@ namespace CodexIdleHibernate
             return new ChatState { Id = id, Host = host, Status = Json.Text(row, "status"),
                 Title = row.TryGetValue("title", out title) && title is string ? (string)title : id };
         }
-        public static async Task<Snapshot> QueryPipeAsync(
-            Func<IDictionary<string, object>, CancellationToken, Task<IDictionary<string, object>>> call, CancellationToken token,
-            Func<IDictionary<string, object>, CancellationToken, Task<IDictionary<string, object>>> read = null)
+        static async Task<IDictionary<string, object>> RetryTimeoutAsync(Func<Task<IDictionary<string, object>>> call, CancellationToken token)
         {
-            var recent = await call(new Dictionary<string, object> { { "limit", 50 } }, token).ConfigureAwait(false);
-            if (Convert.ToInt32(Json.Get(recent, "schemaVersion")) != 4) throw new InvalidDataException("Codex 状态接口版本已变化。");
-            if (Json.List(recent, "unavailableHosts").Count != 0 || Json.List(recent, "unavailableSources").Count != 0)
-                throw new InvalidDataException("Codex 部分会话来源暂不可用，继续等待。");
+            token.ThrowIfCancellationRequested();
+            try { return await call().ConfigureAwait(false); }
+            catch (TimeoutException) { token.ThrowIfCancellationRequested(); }
+            return await call().ConfigureAwait(false);
+        }
+        public static async Task<Snapshot> QueryPipeAsync(
+            Func<string, IDictionary<string, object>, CancellationToken, Task<IDictionary<string, object>>> call, CancellationToken token)
+        {
+            var hosts = await RetryTimeoutAsync(() => call("list_hosts", new Dictionary<string, object>(), token), token).ConfigureAwait(false);
+            var available = Json.List(hosts, "hosts");
+            if (Json.Text(hosts, "currentHostId") != "local" || available.Count != 1 || Json.Text(Json.Map(available[0]), "hostId") != "local")
+                throw new InvalidDataException("无法确认 Codex 只有本机主机，继续等待。");
             var chats = new Dictionary<string, ChatState>();
-            foreach (string key in new[] { "pinnedThreads", "threads" })
-            foreach (object value in Json.List(recent, key))
-            {
-                var row = Json.Map(value);
-                if (Json.Text(row, "kind") != "codex") continue;
-                if (Json.Text(row, "hostId") != "local")
-                    throw new InvalidDataException("检测到远程 Codex 会话；当前工具仅支持本机会话。");
-                Merge(chats, ParseChat(value));
-            }
-            // A recent list is capped at 50. Page through the whole local history so older active chats are included.
+            // The sidebar's recent list includes online sources. Read only paged local Codex history.
             string cursor = null;
             var cursors = new HashSet<string>();
             int historyCount = 0;
@@ -269,7 +274,7 @@ namespace CodexIdleHibernate
                 var args = new Dictionary<string, object> { { "mode", "history" }, { "source", "codex" },
                     { "hostId", "local" }, { "limit", 50 }, { "archived", false } };
                 if (cursor != null) args.Add("cursor", cursor);
-                var page = await call(args, token).ConfigureAwait(false);
+                var page = await RetryTimeoutAsync(() => call("list_threads", args, token), token).ConfigureAwait(false);
                 foreach (object row in Json.List(page, "threads")) { Merge(chats, ParseChat(row)); historyCount++; }
                 object next = Json.Get(page, "nextCursor");
                 cursor = next as string;
@@ -277,10 +282,14 @@ namespace CodexIdleHibernate
                     throw new InvalidDataException("Codex 分页游标无效或重复。");
             } while (cursor != null);
             if (historyCount == 0) throw new InvalidDataException("未能核实本机完整会话列表。");
-            if (read != null)
             foreach (var chat in chats.Values.Where(x => x.IsActive))
             {
-                try { if (await IsAwaitingInputAsync(chat.Id, read, token).ConfigureAwait(false)) chat.Status = "awaitingInput"; }
+                try
+                {
+                    if (await IsAwaitingInputAsync(chat.Id, (args, ct) => call("read_thread", args, ct), token).ConfigureAwait(false))
+                        chat.Status = "awaitingInput";
+                }
+                catch (TimeoutException) { break; } // Unverified active chats still block sleep; do not throw away the list.
                 catch (OperationCanceledException) { token.ThrowIfCancellationRequested(); }
                 catch (Exception) { /* Unverified detail keeps the chat active. */ }
                 token.ThrowIfCancellationRequested();

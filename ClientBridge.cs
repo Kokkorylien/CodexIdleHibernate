@@ -24,6 +24,14 @@ namespace CodexIdleHibernate
         {
             using (var process = Process.GetProcessById(pid)) return process.ProcessName;
         }
+        public static bool IsCodexDesktop(string name, string path)
+        {
+            if (String.Equals(name, "ChatGPT", StringComparison.OrdinalIgnoreCase))
+                return path.IndexOf(@"\OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) >= 0;
+            return ClientName(name) == "Codex" &&
+                (path.IndexOf(@"\OpenAI\Codex\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 path.IndexOf(@"\OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
         public static HashSet<string> Running()
         {
             var clients = new HashSet<string>();
@@ -32,13 +40,13 @@ namespace CodexIdleHibernate
             {
                 try
                 {
-                    string client = ClientName(process.ProcessName);
-                    if (client == "Codex")
+                    string name = process.ProcessName;
+                    string client = ClientName(name);
+                    if (client == "Codex" || String.Equals(name, "ChatGPT", StringComparison.OrdinalIgnoreCase))
                     {
                         // The CLI is also named codex.exe; only the desktop owns this pipe.
-                        string path = process.MainModule.FileName;
-                        if (path.IndexOf(@"\OpenAI\Codex\", StringComparison.OrdinalIgnoreCase) < 0 &&
-                            path.IndexOf(@"\OpenAI.Codex", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        if (!IsCodexDesktop(name, process.MainModule.FileName)) continue;
+                        client = "Codex";
                     }
                     if (client != null) clients.Add(client);
                 }
@@ -56,22 +64,63 @@ namespace CodexIdleHibernate
         public async Task<Snapshot> QueryAsync(CancellationToken token)
         {
             var running = ClientProcesses.Running();
-            bool codex = DesktopBridge.DiscoverPipes().Length != 0;
-            if (running.Contains("Codex") && !codex) throw new IOException("Codex 已打开，但实时状态连接不可用，继续等待。");
-            var queries = new List<Task<Snapshot>>();
-            if (codex) queries.Add(new DesktopBridge(callerId()).QueryAsync(token));
+            string[] pipes = null;
+            string pipeError = null;
+            try { pipes = DesktopBridge.DiscoverPipes(); }
+            catch (Exception error) { pipeError = "无法枚举 Codex 本地连接：" + error.GetType().Name + "。"; }
+            var queries = new Dictionary<string, Func<CancellationToken, Task<Snapshot>>>();
+            if (pipeError != null || pipes.Length != 0 || running.Contains("Codex"))
+                queries.Add("Codex", ct => {
+                    if (pipeError != null) throw new IOException(pipeError);
+                    if (pipes.Length == 0) throw new IOException("Codex 已打开，但本地状态连接不可用。");
+                    return new DesktopBridge(callerId()).QueryAsync(pipes, ct);
+                });
             if (running.Contains("T3 Code"))
-                queries.Add(Task.Run(() => T3Bridge.Query(T3Bridge.DefaultDirectory, token), token));
+                queries.Add("T3 Code", ct => Task.Run(() => T3Bridge.Query(T3Bridge.DefaultDirectory, ct), ct));
             if (queries.Count == 0) throw new IOException("请打开 Codex 或 T3 Code，未连接客户端时不会休眠。");
-            var snapshots = await Task.WhenAll(queries).ConfigureAwait(false);
+            var result = await ReadSourcesAsync(queries, token).ConfigureAwait(false);
+            try { result.Chats.AddRange(CommandActivity.Query(token)); }
+            catch (Exception error)
+            {
+                token.ThrowIfCancellationRequested();
+                result.UnavailableSources["后台命令"] = error.Message;
+            }
+            // A newly opened client or replaced connection must participate in a new complete scan.
+            foreach (string client in ClientProcesses.Running().Except(running))
+                result.UnavailableSources[client] = "检测到新打开的客户端，下一轮重新检查。";
+            if (pipes != null)
+            {
+                try
+                {
+                    if (!DesktopBridge.DiscoverPipes().SequenceEqual(pipes))
+                        result.UnavailableSources["Codex"] = "本地实时连接已变化，下一轮重新检查。";
+                }
+                catch (Exception error)
+                {
+                    result.UnavailableSources["Codex"] = "无法复查 Codex 本地连接：" + error.GetType().Name + "。";
+                }
+            }
             token.ThrowIfCancellationRequested();
-            var commands = CommandActivity.Query(token);
-            // A newly opened client must participate in a new complete scan.
-            if (ClientProcesses.Running().Except(running).Any() || (!codex && DesktopBridge.DiscoverPipes().Length != 0))
-                throw new IOException("检测到新打开的客户端，下一轮重新核实全部会话。");
+            return result;
+        }
+        public static async Task<Snapshot> ReadSourcesAsync(
+            IDictionary<string, Func<CancellationToken, Task<Snapshot>>> queries, CancellationToken token)
+        {
+            var readings = await Task.WhenAll(queries.Select(async source => {
+                try { return new { source = source.Key, snapshot = await source.Value(token).ConfigureAwait(false), error = (string)null }; }
+                catch (Exception error)
+                {
+                    token.ThrowIfCancellationRequested();
+                    return new { source = source.Key, snapshot = (Snapshot)null, error = error.Message };
+                }
+            })).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
             var result = new Snapshot();
-            result.Chats.AddRange(commands);
-            foreach (var snapshot in snapshots) result.Chats.AddRange(snapshot.Chats);
+            foreach (var reading in readings)
+            {
+                if (reading.snapshot == null) result.UnavailableSources.Add(reading.source, reading.error);
+                else result.Chats.AddRange(reading.snapshot.Chats);
+            }
             return result;
         }
     }

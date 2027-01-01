@@ -39,7 +39,7 @@ namespace CodexIdleHibernate
                 {
                     var result = new ClientBridge(CallerId).QueryAsync(CancellationToken.None).GetAwaiter().GetResult();
                     File.WriteAllText(Path.Combine(Root, "last-check.json"), Json.Encode(result.Record()), new System.Text.UTF8Encoding(false));
-                    return 0;
+                    return result.UnavailableSources.Count == 0 ? 0 : 1;
                 }
                 if (DesktopIdentity.RelaunchIfPackaged(args)) return 0;
                 SetCurrentProcessExplicitAppUserModelID("KoTools.CodexIdleHibernate");
@@ -78,6 +78,7 @@ namespace CodexIdleHibernate
         readonly System.Windows.Forms.Timer clock = new System.Windows.Forms.Timer { Interval = 250 };
         readonly Func<CancellationToken, Task<Snapshot>> querySessions;
         readonly Func<bool> userActive;
+        readonly Func<int, CancellationToken, Task> wait;
         readonly object logLock = new object();
         readonly EventWaitHandle stopSignal;
         readonly RegisteredWaitHandle stopRegistration;
@@ -92,10 +93,12 @@ namespace CodexIdleHibernate
         string cancellationReason;
         bool closing;
         bool exitRequested;
-        public MainWindow(bool arm, bool simulate, Func<CancellationToken, Task<Snapshot>> query = null, Func<bool> userActive = null)
+        public MainWindow(bool arm, bool simulate, Func<CancellationToken, Task<Snapshot>> query = null, Func<bool> userActive = null,
+            Func<int, CancellationToken, Task> wait = null)
         {
             querySessions = query ?? new ClientBridge(Program.CallerId).QueryAsync;
             this.userActive = userActive ?? SystemInput.HasRecentInput;
+            this.wait = wait;
             Text = "Codex / T3 Code 空闲后休眠";
             ShowInTaskbar = true;
             ShowIcon = true;
@@ -181,10 +184,14 @@ namespace CodexIdleHibernate
         }
         void RestoreWindow()
         {
+            bool restored = !Visible || WindowState == FormWindowState.Minimized;
             Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             clock.Start(); UpdateClock();
             Activate(); BringToFront();
+            if (restored)
+                try { Log("window_restored", new { monitoring = session != null && !session.IsCancellationRequested }); }
+                catch (IOException) { }
         }
         void UpdateTray(string message)
         {
@@ -246,8 +253,8 @@ namespace CodexIdleHibernate
                     Log(item.Stage, new { message = item.Message, snapshot = item.Snapshot == null ? null : item.Snapshot.Record() });
                     if (!closing && !run.IsCancellationRequested && IsHandleCreated)
                         BeginInvoke((Action)(() => { if (!closing && session == run && !run.IsCancellationRequested) ShowEvent(item); }));
-                }, userActive: userActive);
-                var outcome = await loop.RunAsync(run.Token);
+                }, delay: wait, userActive: userActive);
+                var outcome = await Task.Run(() => loop.RunAsync(run.Token), run.Token);
                 run.Token.ThrowIfCancellationRequested();
                 phase = "stopped"; deadline = null; timing.Text = "如需再次监测，请点击「开始监测」。";
                 if (outcome == MonitorOutcome.InputLimitReached)
@@ -334,6 +341,12 @@ namespace CodexIdleHibernate
                     int i = chats.Rows.Add(text, chat.Title, chat.Client);
                     chats.Rows[i].DefaultCellStyle.ForeColor = chat.IsActive ? Color.FromArgb(175, 83, 12) : Color.FromArgb(70, 75, 82);
                     chats.Rows[i].Cells[1].ToolTipText = chat.Id;
+                }
+                foreach (var source in item.Snapshot.UnavailableSources)
+                {
+                    int i = chats.Rows.Add("未确认", source.Value, source.Key);
+                    chats.Rows[i].DefaultCellStyle.ForeColor = Color.FromArgb(175, 83, 12);
+                    chats.Rows[i].Cells[1].ToolTipText = source.Value;
                 }
             }
             UpdateClock();

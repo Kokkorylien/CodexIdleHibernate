@@ -33,10 +33,10 @@ namespace CodexIdleHibernate
         {
             return new Dictionary<string, object> { { "id", id }, { "title", "会话 " + id }, { "status", status }, { "kind", "codex" }, { "hostId", "local" } };
         }
-        static IDictionary<string, object> Recent(object[] rows = null)
+        static IDictionary<string, object> Hosts(params string[] ids)
         {
-            return new Dictionary<string, object> { { "schemaVersion", 4 }, { "pinnedThreads", rows ?? new object[0] },
-                { "threads", new object[0] }, { "unavailableHosts", new object[0] }, { "unavailableSources", new object[0] } };
+            return new Dictionary<string, object> { { "currentHostId", "local" }, { "hosts", (ids.Length == 0 ? new[] { "local" } : ids)
+                .Select(id => new Dictionary<string, object> { { "hostId", id } }).ToArray() } };
         }
         static IDictionary<string, object> Page(object[] rows, string cursor = null)
         {
@@ -45,7 +45,8 @@ namespace CodexIdleHibernate
         static Task<Snapshot> Scan(params IDictionary<string, object>[] pages)
         {
             int i = 0;
-            return DesktopBridge.QueryPipeAsync((args, ct) => Task.FromResult(pages[i++]), CancellationToken.None);
+            return DesktopBridge.QueryPipeAsync((tool, args, ct) => tool == "read_thread" ? Task.FromResult(new Dictionary<string, object>() as IDictionary<string, object>)
+                : Task.FromResult(pages[i++]), CancellationToken.None);
         }
         static async Task Run()
         {
@@ -71,29 +72,38 @@ namespace CodexIdleHibernate
             await CommandChecks();
             await T3Checks();
             await CodexQuestionChecks();
-            var scan = await Scan(Recent(new[] { Row("same", "active") }), Page(new[] { Row("same", "idle") }));
+            var scan = await Scan(Hosts(), Page(new[] { Row("same", "active") }, "next"), Page(new[] { Row("same", "idle") }));
             Assert(!scan.AllIdle && scan.ActiveCount == 1, "busy observation survives a later idle row in same scan");
             int pageIndex = 0;
-            var paged = await DesktopBridge.QueryPipeAsync((args, ct) => {
+            var paged = await DesktopBridge.QueryPipeAsync((tool, args, ct) => {
+                if (tool == "list_hosts") return Task.FromResult(Hosts());
+                if (tool == "read_thread") throw new TimeoutException("active detail unavailable");
+                Assert(tool == "list_threads" && Object.Equals(args["mode"], "history") && Object.Equals(args["source"], "codex") &&
+                    Object.Equals(args["hostId"], "local") && Object.Equals(args["limit"], 50) && Object.Equals(args["archived"], false),
+                    "Codex asks only for local history, never for online sidebar data");
                 pageIndex++;
-                if (pageIndex == 1) return Task.FromResult(Recent());
-                Assert(Object.Equals(args["limit"], 50) && Object.Equals(args["archived"], false), "full history page request");
+                if (pageIndex == 1) throw new TimeoutException("transient history timeout");
                 if (pageIndex == 2) return Task.FromResult(Page(Enumerable.Range(0, 50).Select(i => Row(i.ToString(), "idle")).ToArray(), "page2"));
                 Assert(Object.Equals(args["cursor"], "page2"), "cursor passed to next page");
                 return Task.FromResult(Page(new[] { Row("older-active", "active") }));
             }, CancellationToken.None);
-            Assert(paged.Chats.Count == 51 && paged.ActiveCount == 1, "active chat beyond first 50 is detected");
-            var unavailable = Recent(); unavailable["unavailableHosts"] = new object[] { "offline" };
-            await Reject(async () => { await Scan(unavailable); }, "unavailable host blocks decision");
-            unavailable = Recent(); unavailable["unavailableSources"] = new object[] { "chatgpt" };
-            await Reject(async () => { await Scan(unavailable); }, "unavailable source blocks decision");
-            var broken = Recent(); broken.Remove("threads");
-            await Reject(async () => { await Scan(broken); }, "missing list blocks decision");
+            Assert(paged.Chats.Count == 51 && paged.ActiveCount == 1 && pageIndex == 3, "retry recovers the first page; older active work survives detail timeout");
+            await Reject(() => Scan(Hosts("local", "ssh")), "remote configured host blocks a local-only decision");
+            var broken = Hosts(); broken.Remove("hosts");
+            await Reject(() => Scan(broken), "unverified host list blocks decision");
             var remote = (IDictionary<string, object>)Row("remote", "idle"); remote["hostId"] = "ssh";
-            await Reject(async () => { await Scan(Recent(new object[] { remote })); }, "remote host blocks local-only utility");
-            await Reject(async () => { await Scan(Recent(), Page(new object[0])); }, "empty history cannot hibernate");
-            await Reject(async () => { await Scan(Recent(), Page(new[] { Row("a", "idle") }, "repeat"), Page(new object[0], "repeat")); },
+            await Reject(() => Scan(Hosts(), Page(new object[] { remote })), "remote row blocks local-only utility");
+            await Reject(() => Scan(Hosts(), Page(new object[0])), "empty history cannot hibernate");
+            await Reject(() => Scan(Hosts(), Page(new[] { Row("a", "idle") }, "repeat"), Page(new object[0], "repeat")),
                 "repeated history cursor rejected");
+            int timeouts = 0;
+            await Reject(() => DesktopBridge.QueryPipeAsync((tool, args, ct) => { timeouts++; throw new TimeoutException(); }, CancellationToken.None),
+                "persistent local timeout is reported without an online fallback");
+            Assert(timeouts == 2, "exactly one retry per timed-out request");
+            Assert(ClientProcesses.IsCodexDesktop("ChatGPT", @"C:\WindowsApps\OpenAI.Codex_1\app\ChatGPT.exe") &&
+                !ClientProcesses.IsCodexDesktop("ChatGPT", @"C:\WindowsApps\OpenAI.ChatGPT_1\app\ChatGPT.exe") &&
+                !ClientProcesses.IsCodexDesktop("codex", @"C:\tools\codex.exe"), "recognize packaged Codex even when its pipe is missing, without mistaking CLI or ChatGPT");
+            await PartialReadChecks();
 
             var delays = new List<int>(); int reads = 0, actions = 0;
             var states = new[] { State("active"), State("idle"), State("idle") };
@@ -149,6 +159,27 @@ namespace CodexIdleHibernate
                 "tool failure cannot become an empty successful snapshot");
             await NamedPipeRoundTrip();
             await CancelPendingPipe();
+        }
+        static async Task PartialReadChecks()
+        {
+            var t3 = State("idle"); t3.Chats[0].Client = "T3 Code";
+            var partial = await ClientBridge.ReadSourcesAsync(new Dictionary<string, Func<CancellationToken, Task<Snapshot>>> {
+                { "Codex", ct => { throw new TimeoutException("本地状态超时"); } }, { "T3 Code", ct => Task.FromResult(t3) }
+            }, CancellationToken.None);
+            Assert(partial.Chats.Single().Client == "T3 Code" && partial.UnavailableSources["Codex"].Contains("超时") && !partial.AllIdle,
+                "failed Codex query keeps fresh T3 results without authorizing sleep");
+            var codexOnly = await ClientBridge.ReadSourcesAsync(new Dictionary<string, Func<CancellationToken, Task<Snapshot>>> {
+                { "Codex", ct => Task.FromResult(State("active")) }, { "T3 Code", ct => { throw new IOException("database unavailable"); } }
+            }, CancellationToken.None);
+            Assert(codexOnly.ActiveCount == 1 && codexOnly.UnavailableSources.ContainsKey("T3 Code"), "failed T3 query keeps fresh Codex results");
+            var states = new[] { partial, State("idle"), partial, State("idle"), State("idle") };
+            int reads = 0, actions = 0;
+            var delays = new List<int>();
+            var loop = new MonitorLoop(ct => Task.FromResult(states[reads++]), ct => { actions++; return Task.FromResult(true); }, e => { },
+                delay: (ms, ct) => { delays.Add(ms); return Task.FromResult(true); });
+            await loop.RunAsync(CancellationToken.None);
+            Assert(reads == 5 && actions == 1 && delays.SequenceEqual(new[] { 60000, 30000, 60000, 30000 }),
+                "partial results block entering countdown and veto a final recheck; a later complete scan recovers by itself");
         }
         static async Task ActivityChecks()
         {
@@ -273,13 +304,13 @@ namespace CodexIdleHibernate
             var page = Json.Map(Json.Decode(Json.Encode(new { threadId = "test", turnId = "turn", items = new[] { busy }, nextItemCursor = (string)null })));
             Assert(!await DesktopBridge.IsAwaitingInputAsync("test", (args, ct) => Task.FromResult(args.ContainsKey("itemCursor") ? page : first), CancellationToken.None),
                 "running work on an older page of the Codex turn still blocks sleep");
-            int calls = 0;
-            var merged = await DesktopBridge.QueryPipeAsync((args, ct) => Task.FromResult(++calls == 1 ? Recent() : Page(new[] { Row("test", "active") })),
-                CancellationToken.None, (args, ct) => Task.FromResult(waitOnly));
+            var merged = await DesktopBridge.QueryPipeAsync((tool, args, ct) => Task.FromResult(tool == "list_hosts" ? Hosts() :
+                tool == "read_thread" ? waitOnly : Page(new[] { Row("test", "active") })), CancellationToken.None);
             Assert(merged.AllIdle && merged.Chats.Single().Status == "awaitingInput", "live Codex wait state refines the coarse active list result");
-            calls = 0;
-            merged = await DesktopBridge.QueryPipeAsync((args, ct) => Task.FromResult(++calls == 1 ? Recent() : Page(new[] { Row("test", "active") })),
-                CancellationToken.None, (args, ct) => { throw new IOException("detail unavailable"); });
+            merged = await DesktopBridge.QueryPipeAsync((tool, args, ct) => {
+                if (tool == "read_thread") throw new IOException("detail unavailable");
+                return Task.FromResult(tool == "list_hosts" ? Hosts() : Page(new[] { Row("test", "active") }));
+            }, CancellationToken.None);
             Assert(!merged.AllIdle && merged.ActiveCount == 1, "unavailable Codex runtime detail does not turn active work into idle");
         }
         [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
@@ -409,12 +440,12 @@ INSERT INTO orchestration_v2_projection_runtime_requests VALUES('ask','t','pendi
                 var args = Json.Map(Json.Get(request, "params"));
                 Assert(Object.Equals(args["tool"], "list_threads") && Object.Equals(args["threadId"], "test-thread"), "native request uses read-only list_threads");
                 var response = new { jsonrpc = "2.0", id = request["id"], result = new { success = true,
-                    contentItems = new[] { new { type = "inputText", text = Json.Encode(Recent()) } } } };
+                    contentItems = new[] { new { type = "inputText", text = Json.Encode(Page(new[] { Row("pipe-test", "idle") })) } } } };
                 byte[] body = Encoding.UTF8.GetBytes(Json.Encode(response));
                 byte[] frame = BitConverter.GetBytes(body.Length).Concat(body).ToArray();
                 for (int i = 0; i < frame.Length; i += 3) await server.WriteAsync(frame, i, Math.Min(3, frame.Length - i));
                 var result = await client;
-                Assert(Convert.ToInt32(result["schemaVersion"]) == 4, "partial header/body reads round-trip over real Windows pipe");
+                Assert(Json.Text(Json.Map(Json.List(result, "threads")[0]), "id") == "pipe-test", "partial header/body reads round-trip over real Windows pipe");
             }
         }
         static async Task CancelPendingPipe()
